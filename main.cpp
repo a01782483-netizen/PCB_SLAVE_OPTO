@@ -4,6 +4,14 @@
 static H_bridge motor;
 static QuadratureEncoder encoder;
 static PID controler;
+static rgb_sensor *colorSensor=nullptr; // Instancia local de app_main, vida completa del loop.
+static ViscosityMode selectedMode=ViscosityMode::NONE;
+static rgb_sensor::Color candidateColor=rgb_sensor::UNKNOWN;
+static unsigned stableColorReadings=0;
+static int64_t lastColorRead=0,pumpingTimeUs=0;
+static const char *modeName(){
+    return selectedMode==ViscosityMode::HIGH?"HIGH":selectedMode==ViscosityMode::LOW?"LOW":"NONE";
+}
 static SimplePWM pump;
 static Buzzer buzzer;
 static StepperMotorNema stepper_1(DIR_1,PUL_1,STEP_DELAY_1);
@@ -50,7 +58,10 @@ static void fail(SimpleUART &uart,const char *reason){
 }
 static void complete(SimpleUART &uart,NextCommand next){
     nextCommand=next;active=false;action=Action::IDLE;
-    std::strcpy(cachedVerb,"DONE");std::strcpy(cachedData,lastCommand);
+    std::strcpy(cachedVerb,"DONE");
+    if(!std::strcmp(lastCommand,"START"))
+        std::snprintf(cachedData,sizeof(cachedData),"START,%s",modeName());
+    else std::strcpy(cachedData,lastCommand);
     report(uart,"Terminado: %s",lastCommand);
     Protocol::send(uart,session,lastId,cachedVerb,cachedData);
 }
@@ -114,8 +125,8 @@ static void receive(SimpleUART &uart,const char *line,int64_t now){
     active=true;actionStarted=now;
     switch(nextCommand){
     case NextCommand::START:
-        stopLocal();report(uart,"START aceptado. Esperando calibracion de aire en master.");
-        complete(uart,NextCommand::DOWN);break;
+        stopLocal();selectedMode=ViscosityMode::NONE;pumpingTimeUs=0;
+        action=Action::SELECT_COLOR;break;
     case NextCommand::DOWN:action=Action::DOWN;break;
     case NextCommand::UP:action=Action::UP;break;
     case NextCommand::DOSE:action=Action::DOSE;break;
@@ -153,6 +164,9 @@ extern "C" void app_main(){
     SimpleUART uart(BAUD_RATE,UART_NUM_2,UART_TX,UART_RX,2048);
     ESP_ERROR_CHECK(uart_set_line_inverse(UART_NUM_2,UART_SIGNAL_INV_DISABLE));
     LineReader<Protocol::FRAME_SIZE> receiver;
+    SimpleI2C colorBus(COLOR_I2C_HZ,COLOR_I2C_PORT,COLOR_SDA_PIN,COLOR_SCL_PIN);
+    rgb_sensor sensor(colorBus);colorSensor=&sensor;
+    // No escanear ni leer continuamente: I2C se usa solamente en SELECT_COLOR.
 
     while(1){
         const int64_t now=esp_timer_get_time();
@@ -162,12 +176,48 @@ extern "C" void app_main(){
         if(bootStop)fail(uart,"BOOT_SLAVE");
         if(session&&action!=Action::ERROR&&now-lastPeer>=Protocol::LINK_TIMEOUT_US)fail(uart,"UART_SIN_HEARTBEAT");
         if(!session&&now-lastBootNotice>=1000000LL){Protocol::send(uart,0,0,"BOOT","STEPPERS");lastBootNotice=now;}
-        if(active&&now-actionStarted>=ACTION_TIMEOUT_US)fail(uart,"TIMEOUT_ACCION");
+        if(active&&action==Action::SELECT_COLOR&&now-actionStarted>=COLOR_TIMEOUT_US)
+            fail(uart,"COLOR_NO_DETECTADO");
+        else if(active&&now-actionStarted>=ACTION_TIMEOUT_US)fail(uart,"TIMEOUT_ACCION");
         const bool is_new_state=action!=lastAction;lastAction=action;
         if(is_new_state){pasos_1=pasos_2=phase=0;actionStarted=phaseStarted=now;}
 
         switch(action){
         case Action::IDLE:break;
+        case Action::SELECT_COLOR:
+            if(is_new_state){
+                candidateColor=rgb_sensor::UNKNOWN;stableColorReadings=0;lastColorRead=now;
+                report(uart,"Detectando color: SDA23 SCL22. Verde=HIGH/3s, rojo=LOW/6s.");
+                if(!colorSensor || !colorSensor->begin()){
+                    fail(uart,"COLOR_SENSOR_INIT");break;
+                }
+                if(!colorSensor->setRanges(COLOR_RED_RANGE,COLOR_GREEN_RANGE,COLOR_MIN_CLEAR)){
+                    fail(uart,"COLOR_RANGOS_INVALIDOS");break;
+                }
+            }
+            if(now-lastColorRead>=COLOR_READ_INTERVAL_US){
+                lastColorRead=now;
+                rgb_sensor::Reading reading;
+                if(!colorSensor->read(reading)){
+                    candidateColor=rgb_sensor::UNKNOWN;stableColorReadings=0;
+                    break; // Aun sin dato valido; el timeout sigue contando.
+                }
+                const auto color=colorSensor->getColor(reading);
+                if(color==rgb_sensor::UNKNOWN){candidateColor=color;stableColorReadings=0;}
+                else if(color==candidateColor)++stableColorReadings;
+                else {candidateColor=color;stableColorReadings=1;}
+                report(uart,"COLOR %s R%.1f G%.1f B%.1f C%u estable=%u/%u",
+                    color==rgb_sensor::GREEN?"GREEN":color==rgb_sensor::RED?"RED":"UNKNOWN",
+                    reading.red_percent,reading.green_percent,reading.blue_percent,
+                    static_cast<unsigned>(reading.clear),stableColorReadings,COLOR_STABLE_READINGS);
+                if(stableColorReadings>=COLOR_STABLE_READINGS){
+                    selectedMode=color==rgb_sensor::GREEN?ViscosityMode::HIGH:ViscosityMode::LOW;
+                    pumpingTimeUs=selectedMode==ViscosityMode::HIGH?PUMP_HIGH_TIME_US:PUMP_LOW_TIME_US;
+                    report(uart,"Modo %s guardado para este ciclo. Bomba %.1f s.",modeName(),pumpingTimeUs*1e-6);
+                    complete(uart,NextCommand::DOWN);
+                }
+            }
+            break;
         case Action::DOWN:
             if(is_new_state){stepper_1.setDirection(DIR_DOWN);report(uart,"Bajando %d pasos al jabon.",NUM_STEPS_1);}
             if(step1Done(NUM_STEPS_1,now))complete(uart,NextCommand::UP);
@@ -178,10 +228,13 @@ extern "C" void app_main(){
             break;
         case Action::DOSE:
             if(is_new_state){
+                if(selectedMode==ViscosityMode::NONE||pumpingTimeUs<=0){
+                    fail(uart,"DOSIS_SIN_COLOR");break;
+                }
                 stepper_1.setDirection(DIR_DOWN);pump.setDuty(PUMP_DUTY);
-                report(uart,"Bomba %.0f%% durante %.1f s.",PUMP_DUTY,PUMPING_TIME*1e-6);
+                report(uart,"Bomba modo %s: %.0f%% durante %.1f s.",modeName(),PUMP_DUTY,pumpingTimeUs*1e-6);
             }
-            if(phase==0&&now-phaseStarted>=PUMPING_TIME){
+            if(phase==0&&now-phaseStarted>=pumpingTimeUs){
                 pump.setDuty(0);phase=1;report(uart,"Bomba apagada. Bajando %d pasos a muestra.",NUM_STEPS_1);
             }else if(phase==1&&step1Done(NUM_STEPS_1,now))complete(uart,NextCommand::BEEP);
             break;
@@ -202,9 +255,12 @@ extern "C" void app_main(){
             break;
         case Action::WASH:
             if(is_new_state){stepper_1.setDirection(DIR_DOWN);report(uart,"Bajando %d pasos al agua.",NUM_STEPS_WATER);}
-            if(phase==0&&step1Done(NUM_STEPS_WATER,now)){
-                phase=1;phaseStarted=now;report(uart,"Lavado por inmersion: %.1f s.",WASHING_TIME_US*1e-6);
-            }else if(phase==1&&now-phaseStarted>=WASHING_TIME_US)complete(uart,NextCommand::DRY);
+            if(step1Done(NUM_STEPS_WATER,now)){
+                // DONE WASH confirma bajada terminada. La MASTER hace el giro
+                // y comprueba parada antes de autorizar DRY; aqui no se sube solo.
+                report(uart,"Sonda en agua. Esperando lavado y parada del motor en master.");
+                complete(uart,NextCommand::DRY);
+            }
             break;
         case Action::DRY:
             if(is_new_state){stepper_1.setDirection(DIR_UP);report(uart,"Subiendo a secado: %d pasos.",NUM_STEPS_DRY);}

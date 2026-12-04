@@ -12,6 +12,8 @@
 #include "SimpleUART.h"
 #include "Protocol.h"
 #include "stepmotor.h"
+#include "SimpleI2C.h"
+#include "rgb_sensor.h"
 #include <esp_err.h>
 #include <esp_task_wdt.h>
 #include <esp_timer.h>
@@ -46,16 +48,16 @@ constexpr int NUM_STEPS_1 = 26500; // Altura inicial <-> jabon / muestra.
 // STEPPER 2: traslado horizontal.
 constexpr gpio_num_t DIR_2 = GPIO_NUM_16;
 constexpr gpio_num_t PUL_2 = GPIO_NUM_4;
-constexpr uint32_t STEP_DELAY_2 = 1000;
+constexpr uint32_t STEP_DELAY_2 = 5000;
 constexpr bool DIR_TO_CLEANING = false;
 constexpr bool DIR_TO_HOME = !DIR_TO_CLEANING;
 constexpr int NUM_STEPS_2 = 400;
 
-// Recorrido actual: el agua esta 2000 pasos debajo de la altura de traslado.
+// Recorrido actual: el agua esta 20000 pasos debajo de la altura de traslado.
 // Bajada y subida iguales para regresar a la misma altura.
-constexpr int NUM_STEPS_DRY = 2000;
+constexpr int NUM_STEPS_DRY = 20000;
 constexpr int NUM_STEPS_WATER = NUM_STEPS_DRY;
-constexpr int64_t WASHING_TIME_US = 10000000LL; // 10 s dentro del agua.
+// La duracion y el duty del lavado giratorio se configuran en VISCO master.
 constexpr int64_t DRYING_TIME_US = 10000000LL;  // 10 s con ventilador.
 
 // Bomba IR2112 + IRF3205: PWM al pin logico de mando de la etapa existente.
@@ -65,7 +67,8 @@ constexpr uint8_t PUMP_CHANNEL = 2;
 constexpr ledc_timer_t PUMP_TIMER = LEDC_TIMER_1;
 constexpr uint32_t PUMP_FREQUENCY_HZ = 1000;
 constexpr float PUMP_DUTY = 50.0f;
-constexpr int64_t PUMPING_TIME = 9000000LL; // Encendida DURANTE 9 s.
+constexpr int64_t PUMP_HIGH_TIME_US = 100000LL; // Verde -> HIGH: 3 s.
+constexpr int64_t PUMP_LOW_TIME_US  = 930000LL; // Rojo -> LOW: 6 s.
 
 // Ventilador DC con encoder y puente H.
 constexpr uint8_t FAN_IN_1 = 25;
@@ -82,8 +85,8 @@ constexpr float PPR = 495.45f;
 constexpr float DEGREES_PER_EDGE = 360.0f / (2.0f * PPR);
 constexpr int64_t PID_DT_US = 20000LL;
 constexpr float RPM_FILTER_ALPHA = 0.2f;
-constexpr float KP = 1.3f;
-constexpr float KI = 0.4f;
+constexpr float KP = 0.3f;
+constexpr float KI = 4.6f;
 constexpr float KD = 0.0f;
 
 // Buzzer PASIVO: red BUZZER del esquema -> IO19 (pin fisico 31).
@@ -107,12 +110,30 @@ static constexpr Buzzer::Note RESULT_MELODY[] = {
 constexpr std::size_t RESULT_MELODY_SIZE =
     sizeof(RESULT_MELODY) / sizeof(RESULT_MELODY[0]);
 
+// Sensor de color en la slave. GPIO21 sigue reservado para la bomba.
+constexpr gpio_num_t COLOR_SDA_PIN = GPIO_NUM_23;
+constexpr gpio_num_t COLOR_SCL_PIN = GPIO_NUM_22;
+constexpr i2c_port_t COLOR_I2C_PORT = I2C_NUM_0;
+constexpr int COLOR_I2C_HZ = 100000;
+constexpr int64_t COLOR_READ_INTERVAL_US = 500000LL;
+constexpr int64_t COLOR_TIMEOUT_US = 60000000LL;
+constexpr unsigned COLOR_STABLE_READINGS = 3;
+constexpr uint16_t COLOR_MIN_CLEAR = 200;
+// Rangos EXACTOS del programa de color que ya funciono con tu amigo.
+static rgb_sensor::Range COLOR_RED_RANGE = {62,72, 13,22, 11,21};
+static rgb_sensor::Range COLOR_GREEN_RANGE = {25,33, 41,49, 23,30};
+enum class ViscosityMode { NONE, LOW, HIGH };
+
 constexpr int64_t ACTION_TIMEOUT_US=60000000LL;
 
-enum class Action { IDLE, DOWN, UP, DOSE, BEEP, CLEAN_MOVE, WASH, DRY, HOME, ERROR, NONE };
+enum class Action { IDLE, SELECT_COLOR, DOWN, UP, DOSE, BEEP, CLEAN_MOVE, WASH, DRY, HOME, ERROR, NONE };
 // Valida el orden de las operaciones; la master gobierna la secuencia completa.
 enum class NextCommand { START, DOWN, UP, DOSE, BEEP, CLEAN_MOVE, WASH, DRY, HOME };
 
+static_assert(COLOR_SDA_PIN != PUMP_PIN && COLOR_SCL_PIN != PUMP_PIN,
+              "I2C no debe usar el pin de bomba");
+static_assert(COLOR_STABLE_READINGS > 0 && COLOR_TIMEOUT_US <= ACTION_TIMEOUT_US,
+              "Revisar limites de deteccion de color");
 static_assert(NUM_STEPS_1 > 0 && NUM_STEPS_2 > 0 && NUM_STEPS_WATER > 0,
               "Los recorridos deben ser positivos");
 static_assert(NUM_STEPS_DRY == NUM_STEPS_WATER,
